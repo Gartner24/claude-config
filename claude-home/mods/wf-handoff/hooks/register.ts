@@ -287,9 +287,10 @@ async function template($: EngineInterface, name: 'sections' | 'instructions') {
   return $.fs.read(path).catch(() => $.fs.read(`${$.plugin.root}/templates/${name}.md`))
 }
 
+// null: the list failed (2026-11-30: a lost hooks worker), which is not "no agents"
 async function agentsRunning($: EngineInterface) {
-  const list = await $.agent.list().catch(() => [])
-  return list.filter(a => a.status === 'pending' || a.status === 'running' || a.status === 'waiting').length
+  const list = await $.agent.list().catch(() => null)
+  return list && list.filter(a => a.status === 'pending' || a.status === 'running' || a.status === 'waiting').length
 }
 
 // Every caller is in the gated phase; the wait runs off the hook, so turns and prompts go on
@@ -302,8 +303,11 @@ async function startHandoff($: EngineInterface) {
   await log($, `waiting for ${busy} background agent(s) before the handoff`)
   void (async () => {
     const until = (await $.clock.now()) + AGENT_WAIT_MS
-    while ((await agentsRunning($)) && (await $.clock.now()) < until) await $.clock.sleep(AGENT_POLL_MS)
+    let busy: number | null
+    while ((busy = await agentsRunning($)) && (await $.clock.now()) < until) await $.clock.sleep(AGENT_POLL_MS)
     waitingAgents = false
+    // this copy lost its session; the fresh copy keeps the gated phase and starts the handoff
+    if (busy === null) return log($, 'agent list failed; the wait stops here')
     if (chain?.phase !== 'gated') return
     await log($, (await agentsRunning($)) ? `agents still running after ${AGENT_WAIT_MS / 60000} min; handoff starts` : 'background agents done; handoff starts')
     await beginHandoff($)
@@ -600,8 +604,9 @@ export const register: Register = (on, options) => {
     if (word === 'off' || word === 'on') chain.off = word === 'off'
     chain.startedAt ??= new Date(await $.clock.now()).toISOString()
     // A reload mid handoff loses the in-memory flags and timers that would finish it, so the
-    // phase would hold every typed prompt forever.
-    if (['gated', 'rolling', 'clearing', 'seeding'].includes(chain.phase)) {
+    // phase would hold every typed prompt forever. Gated has started nothing yet: the next prompt,
+    // step or turn end starts the handoff (2026-11-30, a lost hooks worker mid agent wait).
+    if (['rolling', 'clearing', 'seeding'].includes(chain.phase)) {
       await log($, `failed: the mod reloaded during ${chain.phase}`)
       await setPhase($, 'failed')
       $.ui.status('auto handoff failed: the mod reloaded mid handoff')

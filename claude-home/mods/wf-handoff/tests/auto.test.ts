@@ -33,7 +33,7 @@ function world(on: On, env: Record<string, string> = {}) {
     ghArgs: [] as string[][],
     ghCwd: [] as (string | undefined)[],
   }
-  on('agent.list', () => ({ value: w.agents as any }))
+  on('agent.list', () => { if (!w.agents) throw new Error('no session is bound'); return { value: w.agents as any } })
   on('session.cwd', () => ({ value: '/w' }))
   on('session.id', () => ({ value: w.id }))
   on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: w.tokens, window: 1_000_000 }, rateLimits: [] } as any }))
@@ -596,6 +596,34 @@ test('fix 5: the wait is capped at 15 minutes', { options: { threshold: 50000 } 
   await w.clock.advance(60_000 + 5000)
   expect(w.commands.map(c => c.command)).toEqual(['rollover'])
   expect(w.files.get(`${STATE}/auto-handoff.log`)!.text).toContain('agents still running after 15 min; handoff starts')
+})
+
+// 2026-11-30: the hooks worker was lost mid wait; $.agent.list threw, read as "no agents", and the
+// dead copy's $.command.run failed the handoff. An unknown count is not zero: the loop stops.
+test('lost worker: an agent list that fails ends the wait without a handoff or a failure', { options: { threshold: 50000 } }, async ($, on) => {
+  const w = world(on)
+  w.agents = [{ id: 'a1', status: 'running' }]
+  await start($)
+  w.tokens = 60_000
+  await complete($, 'T1')
+  w.agents = null as any // the next on('agent.list') answer throws
+  await w.clock.advance(5000)
+  expect(w.commands).toEqual([])
+  expect(chain(w).phase).toBe('gated')
+  const log = w.files.get(`${STATE}/auto-handoff.log`)!.text
+  expect(log).toContain('agent list failed; the wait stops here')
+  expect(log).not.toContain('handoff starts')
+})
+
+test('lost worker: a fresh copy keeps a gated handoff and starts it on the next prompt', { options: { threshold: 50000 } }, async ($, on) => {
+  const w = world(on)
+  w.files.set(`${STATE}/S1.json`, { text: JSON.stringify({ root: 'S1', session: 'S1', previous: null, startTokens: null, unattended: 0, triggeredAt: null, phase: 'gated', lastRequest: 'x' }), mtimeMs: 0 })
+  w.tokens = 60_000
+  await start($)
+  expect(chain(w).phase).toBe('gated')
+  await typed($, 'still here?')
+  await w.clock.advance(10)
+  expect(w.commands.map(c => c.command)).toEqual(['rollover'])
 })
 
 // 2026-10-22: the handover's facts said "Issues and PRs: none" while the fix PRs #147 and #148,
